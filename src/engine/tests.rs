@@ -664,6 +664,28 @@ async fn per_turn_context_follows_history_so_the_next_turn_reuses_the_cached_pre
 }
 
 #[tokio::test]
+async fn owner_and_member_chats_both_get_the_conversational_voice_in_the_cached_prefix() {
+    let (engine, _, model) = setup(vec![]).await;
+    engine.chat(owner(), "salut").await.unwrap();
+    engine
+        .chat(Actor { user: 2, ..owner() }, "salut")
+        .await
+        .unwrap();
+    let requests = model.requests.lock().await;
+    assert_eq!(requests.len(), 2);
+    for (messages, tools) in requests.iter() {
+        let body = crate::ai::request_body(messages, tools).unwrap();
+        let system: Vec<&str> = body["system"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|block| block["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(system[1], VOICE);
+    }
+}
+
+#[tokio::test]
 async fn history_is_bounded_and_requests_stop_after_eight_rounds() {
     let inspect = actions(vec![json!({"action":"inspect","resource":"server"})]);
     let (engine, _, model) = setup(vec![inspect; 9]).await;
