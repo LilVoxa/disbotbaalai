@@ -1518,9 +1518,10 @@ async fn a_former_owners_finished_job_does_not_block_other_job_reports() {
     let (store, _, jobs) = fixture().await;
     let former = Actor { user: 2, ..actor() };
     for (id, who) in [("stale", former), ("current", actor())] {
-        sqlx::query("INSERT INTO management_jobs(id,actor,guild_id,channel_id,name,status) VALUES(?,?,'10','50','job','succeeded')")
+        sqlx::query("INSERT INTO management_jobs(id,actor,guild_id,channel_id,name,status) VALUES(?,?,'10','50',?,'succeeded')")
             .bind(id)
             .bind(serde_json::to_string(&who).unwrap())
+            .bind(id)
             .execute(&store.pool)
             .await
             .unwrap();
@@ -1531,7 +1532,7 @@ async fn a_former_owners_finished_job_does_not_block_other_job_reports() {
         .await
         .unwrap();
     assert_eq!(reports.len(), 1);
-    assert!(reports[0].contains("Management job current"), "{reports:?}");
+    assert_eq!(reports[0], "current: done.");
     assert_eq!(
         count(
             &store,
@@ -1696,10 +1697,7 @@ async fn a_scheduled_kick_waits_for_its_time_then_runs_once_and_reports() {
         .await
         .unwrap();
     assert_eq!(reports.len(), 1);
-    assert!(
-        reports[0].contains("Scheduled kick of <@2>") && reports[0].contains("succeeded"),
-        "{reports:?}"
-    );
+    assert_eq!(reports[0], "Scheduled kick of <@2>: done.");
     let (next, enabled): (Option<i64>, bool) =
         sqlx::query_as("SELECT next_run,enabled FROM automations WHERE id=?")
             .bind(id)

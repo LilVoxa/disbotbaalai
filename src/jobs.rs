@@ -500,12 +500,20 @@ impl JobService {
                 continue;
             };
             let (done,total):(i64,i64)=sqlx::query_as("SELECT COALESCE(SUM(status='succeeded'),0),COUNT(*) FROM management_steps WHERE job_id=?").bind(&id).fetch_one(&self.store.pool).await?;
-            let content = self.clean(&format!(
-                "Management job {id} ({}): {}. {done}/{total} steps completed. {}",
-                row.get::<String, _>("name"),
-                row.get::<String, _>("status"),
-                row.get::<Option<String>, _>("detail").unwrap_or_default()
-            ));
+            let name: String = row.get("name");
+            let status: String = row.get("status");
+            // A finished job is one short line. Only a job that needs
+            // attention carries its ID and detail, to follow it up.
+            let content = self.clean(&if status != "succeeded" {
+                format!(
+                    "{name}: {status}, {done}/{total} steps done. {} (job {id})",
+                    row.get::<Option<String>, _>("detail").unwrap_or_default()
+                )
+            } else if total > 1 {
+                format!("{name}: done, {done}/{total} steps.")
+            } else {
+                format!("{name}: done.")
+            });
             let mut tx = self.store.pool.begin().await?;
             crate::outbox::enqueue(&mut *tx, actor, &content).await?;
             sqlx::query("UPDATE management_jobs SET notify=0 WHERE id=?")
