@@ -486,3 +486,55 @@ async fn job_status_shortcut_accepts_ids_wrapped_in_punctuation() {
     }
     assert!(model.requests.lock().await.is_empty());
 }
+
+#[tokio::test]
+async fn an_ambiguous_member_name_is_returned_to_the_ai_instead_of_ending_the_request() {
+    let kick = |member: &str| {
+        actions(vec![
+            json!({"action":"moderate","operation":"kick","member":member}),
+        ])
+    };
+    let (engine, api, model) = setup(vec![kick("zig"), kick("2")]).await;
+    api.get_values.lock().await.insert(
+        "/guilds/10/members/search?query=zig&limit=100".into(),
+        json!([
+            {"user":{"id":"2","username":"el.zig","global_name":"zig"},"roles":["30"]},
+            {"user":{"id":"3","username":"ziggy"},"nick":"zig","roles":["40"]}
+        ]),
+    );
+    let reply = engine.chat(owner(), "kick el.zig").await.unwrap();
+    assert_eq!(reply.text, "Done.");
+    let writes = api.writes.lock().await;
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].1, "/guilds/10/members/2");
+    let requests = model.requests.lock().await;
+    assert!(requests[1].0.iter().any(|message| {
+        message["role"] == "tool"
+            && message["content"].as_str().is_some_and(|text| {
+                text.contains("unresolved_member") && text.contains("el.zig (zig), ID 2")
+            })
+    }));
+}
+#[tokio::test]
+async fn the_same_unresolved_member_is_not_looked_up_forever() {
+    let kick = || {
+        actions(vec![
+            json!({"action":"moderate","operation":"kick","member":"ghost"}),
+        ])
+    };
+    let (engine, api, _) = setup(vec![kick(), kick()]).await;
+    let path = "/guilds/10/members/search?query=ghost&limit=100";
+    api.get_values.lock().await.insert(path.into(), json!([]));
+    let reply = engine.chat(owner(), "kick ghost").await.unwrap();
+    assert!(reply.text.starts_with("Stopped:"), "{}", reply.text);
+    assert!(api.writes.lock().await.is_empty());
+    assert_eq!(
+        api.get_paths
+            .lock()
+            .await
+            .iter()
+            .filter(|p| p.as_str() == path)
+            .count(),
+        1
+    );
+}

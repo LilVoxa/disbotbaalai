@@ -228,13 +228,15 @@ impl UpdateRepair {
                 "read_candidate_code" => {
                     let request: ReadCode = serde_json::from_str(args)?;
                     let path = request.path.clone();
+                    let (start_line, line_count) =
+                        crate::updater::line_range(request.start_line, request.line_count);
                     let mut url = reqwest::Url::parse("http://updater/source")?;
                     if let Some(path) = &path {
                         url.query_pairs_mut().append_pair("path", path);
                     }
                     url.query_pairs_mut()
-                        .append_pair("start_line", &request.start_line.unwrap_or(1).to_string())
-                        .append_pair("line_count", &request.line_count.unwrap_or(160).to_string());
+                        .append_pair("start_line", &start_line.to_string())
+                        .append_pair("line_count", &line_count.to_string());
                     if let Some(search) = request.search {
                         url.query_pairs_mut().append_pair("search", &search);
                     }

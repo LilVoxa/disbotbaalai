@@ -18,7 +18,11 @@ impl Code {
 }
 #[async_trait]
 impl CodeGateway for Code {
-    async fn read(&self, actor: Actor, _: ReadCode) -> Result<Value> {
+    async fn read(&self, actor: Actor, args: ReadCode) -> Result<Value> {
+        ensure!(
+            args.path.as_deref() != Some("broken"),
+            "Code updater: Use a positive start line and 1–200 lines"
+        );
         actor.require_owner()?;
         Ok(json!({"path":"src/tools.rs","sha256":"current-hash","content":"pub enum Action {}"}))
     }
@@ -293,4 +297,54 @@ fn negative_phrases_must_be_whole_words_in_tool_learning_requests() {
     ] {
         assert!(!requests_capability(text), "{text}");
     }
+}
+fn broken_read() -> Value {
+    tool("read_code", json!({"path":"broken","start_line":0}))
+}
+#[tokio::test]
+async fn a_rejected_read_is_corrected_by_the_builder_instead_of_ending_the_job() {
+    let (learner, code) = learner(vec![broken_read(), source(), edit("current-hash")], false).await;
+    let output = learner
+        .learn(
+            owner(),
+            LearnCapability {
+                goal: "Learn to schedule a kick".into(),
+            },
+            "",
+            manifest(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(output["status"], "building");
+    assert_eq!(code.submissions.load(Ordering::Relaxed), 1);
+}
+#[tokio::test]
+async fn reads_that_keep_failing_still_end_the_job() {
+    let (learner, code) = learner(vec![broken_read(); 6], false).await;
+    let output = learner
+        .learn(
+            owner(),
+            LearnCapability {
+                goal: "Learn to schedule a kick".into(),
+            },
+            "",
+            manifest(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(output["status"], "failed");
+    assert!(
+        output["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("positive start line")),
+        "{output}"
+    );
+    assert_eq!(code.submissions.load(Ordering::Relaxed), 0);
+}
+#[test]
+fn line_ranges_just_outside_the_updater_limits_are_narrowed() {
+    use crate::updater::line_range;
+    assert_eq!(line_range(None, None), (1, 160));
+    assert_eq!(line_range(Some(0), Some(0)), (1, 1));
+    assert_eq!(line_range(Some(40), Some(500)), (40, 200));
 }

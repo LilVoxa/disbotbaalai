@@ -4,6 +4,7 @@ use crate::{
     jobs::{JobService, Step, StepTool},
     security::Actor,
     store::Store,
+    tools::{self, Action, Moderation},
     welcome::MemberJoin,
 };
 use anyhow::{Result, ensure};
@@ -31,6 +32,20 @@ pub enum Kind {
     DailyDigest,
     TicketAlert,
     AutoRole,
+    /// One member action carried out once, at start_at.
+    Moderation,
+}
+/// What a moderation rule does to its member when it comes due.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduledAction {
+    Kick,
+    Ban,
+    Unban,
+    Timeout,
+    ClearTimeout,
+    AddRole,
+    RemoveRole,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -41,14 +56,23 @@ pub struct AutomationArgs {
     pub kind: Option<Kind>,
     /// Report/reminder destination in this server; defaults to this conversation.
     pub channel: Option<String>,
+    /// auto_role: the role to give. moderation add_role/remove_role: the role to change.
     pub role: Option<String>,
     pub content: Option<String>,
-    /// ISO8601 with explicit UTC offset. Required for reminders; defaults to now for reports.
+    /// ISO8601 with explicit UTC offset. Required for reminders and moderation; defaults to now for reports.
     pub start_at: Option<String>,
-    /// Omit for a one-shot reminder. Daily digests default to 86400; alerts default to 300.
+    /// Omit for a one-shot reminder. Daily digests default to 86400; alerts default to 300. Never for moderation.
     pub interval_seconds: Option<u32>,
     /// Ticket inactivity before an alert, default 86400 seconds, minimum 60.
     pub inactivity_seconds: Option<u32>,
+    /// moderation only: who it applies to, as a Discord user ID or mention, or an exact name. unban needs the user ID.
+    pub member: Option<String>,
+    /// moderation only: what happens to the member at start_at.
+    pub action: Option<ScheduledAction>,
+    /// moderation timeout only: its length in seconds, from 1 to 2419200 (28 days).
+    pub duration_seconds: Option<u32>,
+    /// moderation only: optional reason, recorded in the server's audit log.
+    pub reason: Option<String>,
 }
 #[derive(Serialize, Deserialize)]
 struct Config {
@@ -56,6 +80,66 @@ struct Config {
     role: Option<String>,
     content: Option<String>,
     inactivity_seconds: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    moderation: Option<Scheduled>,
+}
+#[derive(Serialize, Deserialize)]
+struct Scheduled {
+    action: ScheduledAction,
+    /// The member's Discord ID, resolved when the rule was saved.
+    member: String,
+    duration_seconds: Option<u32>,
+    reason: Option<String>,
+}
+impl Config {
+    /// The `server_actions` action a moderation rule runs when it comes due.
+    fn scheduled_action(&self) -> Result<Action> {
+        let scheduled = self
+            .moderation
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("This moderation rule has no action"))?;
+        let member = scheduled.member.clone();
+        let operation = match scheduled.action {
+            ScheduledAction::AddRole | ScheduledAction::RemoveRole => {
+                return Ok(Action::MemberRole {
+                    member,
+                    role: self
+                        .role
+                        .clone()
+                        .ok_or_else(|| anyhow::anyhow!("Say which role to give or remove"))?,
+                    remove: scheduled.action == ScheduledAction::RemoveRole,
+                });
+            }
+            ScheduledAction::Kick => Moderation::Kick,
+            ScheduledAction::Ban => Moderation::Ban,
+            ScheduledAction::Unban => Moderation::Unban,
+            ScheduledAction::Timeout => Moderation::Timeout,
+            ScheduledAction::ClearTimeout => Moderation::ClearTimeout,
+        };
+        Ok(Action::Moderate {
+            member,
+            operation,
+            reason: scheduled.reason.clone(),
+            duration_seconds: scheduled.duration_seconds,
+            nickname: None,
+        })
+    }
+    /// "kick of <@123>", for job names and reports.
+    fn scheduled_summary(&self) -> String {
+        let Some(scheduled) = &self.moderation else {
+            return "moderation".into();
+        };
+        let action = match scheduled.action {
+            ScheduledAction::Kick => "kick",
+            ScheduledAction::Ban => "ban",
+            ScheduledAction::Unban => "unban",
+            ScheduledAction::Timeout => "timeout",
+            ScheduledAction::ClearTimeout => "timeout removal",
+            ScheduledAction::AddRole => "role grant",
+            ScheduledAction::RemoveRole => "role removal",
+        };
+        format!("{action} of <@{}>", scheduled.member)
+    }
 }
 
 pub struct AutomationService {
@@ -109,16 +193,19 @@ impl AutomationService {
                         // A rule runs as the owner who saved it. Any current
                         // owner may show, disable or delete a rule, but only one
                         // saved by a current owner can be turned back on.
-                        stored_actor(&row.get::<String, _>("actor"), guild)?;
+                        let saved_by = stored_actor(&row.get::<String, _>("actor"), guild)?;
                         let config: Config = serde_json::from_str(&row.get::<String, _>("config"))?;
                         let kind: Kind =
                             serde_json::from_value(json!(row.get::<String, _>("kind")))?;
                         let mut world = World::fetch(self.api.as_ref(), guild).await?;
                         self.validate(&mut world, &kind, &config).await?;
+                        if matches!(kind, Kind::Moderation) {
+                            self.check_moderation(saved_by, &world, &config).await?;
+                        }
                         ensure!(
                             matches!(kind, Kind::AutoRole)
                                 || row.get::<Option<i64>, _>("next_run").is_some(),
-                            "Completed one-shot reminders need a new schedule"
+                            "A one-shot rule that already ran needs a new schedule: save a new rule"
                         );
                         // Occurrences missed while the rule was off are skipped,
                         // not delivered late on the next tick.
@@ -129,7 +216,7 @@ impl AutomationService {
                                 .filter(|due| *due < now)
                         {
                             let interval = row.get::<Option<i64>, _>("interval_seconds").ok_or_else(|| {
-                                anyhow::anyhow!("This reminder's time passed while it was off; save a new one with a future start_at")
+                                anyhow::anyhow!("This rule's time passed while it was off; save a new one with a future start_at")
                             })?;
                             moved = Some(next_slot(due, now, interval));
                         }
@@ -187,13 +274,54 @@ impl AutomationService {
             inactivity >= 60,
             "Ticket inactivity threshold must be at least 60 seconds"
         );
+        let moderation = if matches!(kind, Kind::Moderation) {
+            let action = args.action.ok_or_else(|| {
+                anyhow::anyhow!("Supply the moderation action to schedule, such as kick")
+            })?;
+            let named = tools::member_target(
+                actor,
+                world.bot,
+                crate::jobs::required(&args.member, "the member to moderate")?,
+            );
+            // The rule keeps the member's ID: a name could point at someone
+            // else by the time it runs.
+            let member = match discord::parse_id(&named) {
+                Ok(id) => id,
+                Err(_) => {
+                    ensure!(
+                        action != ScheduledAction::Unban,
+                        "Unbanning needs the user's Discord ID: a banned user is no longer a member"
+                    );
+                    discord::id(&world.member(self.api.as_ref(), &named).await?["user"])?
+                }
+            };
+            Some(Scheduled {
+                action,
+                member: member.to_string(),
+                duration_seconds: args.duration_seconds,
+                reason: args.reason.map(|reason| redact(&reason, &self.secrets)),
+            })
+        } else {
+            ensure!(
+                args.member.is_none()
+                    && args.action.is_none()
+                    && args.duration_seconds.is_none()
+                    && args.reason.is_none(),
+                "member, action, duration_seconds and reason only apply to kind moderation"
+            );
+            None
+        };
         let config = Config {
             channel,
             role,
             content,
             inactivity_seconds: inactivity,
+            moderation,
         };
         self.validate(&mut world, &kind, &config).await?;
+        if matches!(kind, Kind::Moderation) {
+            self.check_moderation(actor, &world, &config).await?;
+        }
         let now = poise::serenity_prelude::Timestamp::now().unix_timestamp();
         let next = if matches!(kind, Kind::AutoRole) {
             None
@@ -211,13 +339,20 @@ impl AutomationService {
                 time
             } else {
                 ensure!(
-                    !matches!(kind, Kind::Reminder),
-                    "A reminder needs an explicit start_at timestamp"
+                    !matches!(kind, Kind::Reminder | Kind::Moderation),
+                    "This rule needs an explicit start_at timestamp"
                 );
                 now
             })
         };
         let interval = match kind {
+            Kind::Moderation => {
+                ensure!(
+                    args.interval_seconds.is_none(),
+                    "A scheduled moderation runs once; omit interval_seconds"
+                );
+                None
+            }
             Kind::AutoRole => None,
             Kind::DailyDigest => Some(args.interval_seconds.unwrap_or(86400)),
             Kind::TicketAlert => Some(args.interval_seconds.unwrap_or(300)),
@@ -229,7 +364,7 @@ impl AutomationService {
         );
         let id = uuid::Uuid::new_v4().simple().to_string();
         let kind = serde_json::to_value(&kind)?.as_str().unwrap().to_string();
-        sqlx::query("INSERT INTO automations(id,guild_id,actor,name,kind,config,next_run,interval_seconds) VALUES(?,?,?,?,?,?,?,?)").bind(&id).bind(guild.to_string()).bind(serde_json::to_string(&actor)?).bind(redact(name,&self.secrets)).bind(&kind).bind(redact_value(serde_json::to_value(config)?,&self.secrets).to_string()).bind(next).bind(interval.map(i64::from)).execute(&self.store.pool).await?;
+        sqlx::query("INSERT INTO automations(id,guild_id,actor,name,kind,config,next_run,interval_seconds) VALUES(?,?,?,?,?,?,?,?)").bind(&id).bind(guild.to_string()).bind(serde_json::to_string(&actor)?).bind(redact(name,&self.secrets)).bind(&kind).bind(redact_value(serde_json::to_value(&config)?,&self.secrets).to_string()).bind(next).bind(interval.map(i64::from)).execute(&self.store.pool).await?;
         self.store
             .audit(
                 actor,
@@ -238,9 +373,96 @@ impl AutomationService {
                 "success",
             )
             .await?;
+        if let Some(scheduled) = &config.moderation {
+            return Ok(
+                json!({"id":id,"kind":kind,"enabled":true,"next_run_unix":next,"member_id":scheduled.member,"action":scheduled.action,"notice":"Scheduled, not done yet. At that time the bot's permissions and role position are checked again, the action runs once and its result is posted in the report channel. Delete or disable this rule to cancel it."}),
+            );
+        }
         Ok(
             json!({"id":id,"kind":kind,"enabled":true,"next_run_unix":next,"interval_seconds":interval,"notice":"Configured by the owner. Scheduled delivery is journaled and uncertain sends are not repeated."}),
         )
+    }
+    /// Checks that a moderation rule could run right now: the member, the
+    /// bot's permission and its role position. The job runner checks all of
+    /// it again when the rule comes due.
+    async fn check_moderation(&self, actor: Actor, world: &World, config: &Config) -> Result<()> {
+        tools::build(
+            actor,
+            self.api.as_ref(),
+            world.clone(),
+            config.scheduled_action()?,
+        )
+        .await?
+        .validate(actor, self.api.as_ref())
+        .await
+    }
+    /// Hands a due moderation rule to the job runner, at most once. The run is
+    /// claimed before the job is queued: a crash in between leaves it
+    /// `claiming`, which `recover` turns into `unknown`, and it is not queued
+    /// again.
+    async fn run_moderation(
+        &self,
+        id: &str,
+        due: i64,
+        actor: Actor,
+        config: &Config,
+    ) -> Result<()> {
+        let occurrence = due.to_string();
+        let claim=sqlx::query("INSERT OR IGNORE INTO automation_runs(automation_id,occurrence,status) SELECT ?,?,'claiming' WHERE EXISTS(SELECT 1 FROM automations WHERE id=? AND enabled=1 AND next_run=?)").bind(id).bind(&occurrence).bind(id).bind(due).execute(&self.store.pool).await?;
+        let summary = config.scheduled_summary();
+        let mut notice = None;
+        if claim.rows_affected() == 1 {
+            let queued = async {
+                let action = serde_json::to_value(config.scheduled_action()?)?;
+                self.jobs
+                    .submit_literal(
+                        actor,
+                        &format!("Scheduled {summary}"),
+                        vec![Step {
+                            key: "moderate".into(),
+                            tool: StepTool::ServerActions,
+                            action,
+                        }],
+                    )
+                    .await
+            }
+            .await;
+            let (status, detail) = match queued {
+                Ok(data) => ("queued", data.to_string()),
+                Err(error) => {
+                    let detail = redact(&error.to_string(), &self.secrets);
+                    notice = Some(format!(
+                        "Scheduled {summary} (rule {id}) could not start: {detail}. Nothing was changed."
+                    ));
+                    ("failed", detail)
+                }
+            };
+            sqlx::query("UPDATE automation_runs SET status=?,detail=? WHERE automation_id=? AND occurrence=?").bind(status).bind(detail).bind(id).bind(&occurrence).execute(&self.store.pool).await?;
+        } else {
+            let interrupted: Option<String> = sqlx::query_scalar(
+                "SELECT status FROM automation_runs WHERE automation_id=? AND occurrence=?",
+            )
+            .bind(id)
+            .bind(&occurrence)
+            .fetch_optional(&self.store.pool)
+            .await?;
+            if interrupted.as_deref() == Some("unknown") {
+                notice = Some(format!(
+                    "Scheduled {summary} (rule {id}) was interrupted by a restart and was not retried. Check the server and the management jobs, then schedule it again if it did not happen."
+                ));
+            }
+        }
+        let mut tx = self.store.pool.begin().await?;
+        if let Some(notice) = notice {
+            crate::outbox::enqueue(&mut *tx, actor, &notice).await?;
+        }
+        sqlx::query("UPDATE automations SET next_run=NULL,enabled=0 WHERE id=? AND next_run=?")
+            .bind(id)
+            .bind(due)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
     }
     /// Checks a rule against `world`, the server as fetched by the caller.
     async fn validate(&self, world: &mut World, kind: &Kind, config: &Config) -> Result<()> {
@@ -320,11 +542,15 @@ impl AutomationService {
                 }
             };
             actor.channel = config.channel;
+            if matches!(kind, Kind::Moderation) {
+                self.run_moderation(&id, due, actor, &config).await?;
+                continue;
+            }
             // Native rule content is static data. Permission changes are rechecked by the outbox at send time.
             let text = match kind {
                 Kind::Reminder => config.content.clone(),
                 Kind::DailyDigest => Some(self.digest(guild).await?),
-                Kind::TicketAlert | Kind::AutoRole => None,
+                Kind::TicketAlert | Kind::AutoRole | Kind::Moderation => None,
             };
             let interval: Option<i64> = row.get("interval_seconds");
             let next = interval.map(|interval| next_slot(due, now, interval));

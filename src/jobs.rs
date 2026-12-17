@@ -484,7 +484,7 @@ impl JobService {
             )
             .await?;
         }
-        let rows=sqlx::query("SELECT id,actor,status,detail FROM management_jobs WHERE notify=1 AND status IN ('succeeded','failed','uncertain','cancelled','paused') LIMIT 10").fetch_all(&self.store.pool).await?;
+        let rows=sqlx::query("SELECT id,actor,name,status,detail FROM management_jobs WHERE notify=1 AND status IN ('succeeded','failed','uncertain','cancelled','paused') LIMIT 10").fetch_all(&self.store.pool).await?;
         for row in rows {
             let id: String = row.get("id");
             // A job whose owner has since left OWNER_IDS gets no report, and
@@ -501,7 +501,8 @@ impl JobService {
             };
             let (done,total):(i64,i64)=sqlx::query_as("SELECT COALESCE(SUM(status='succeeded'),0),COUNT(*) FROM management_steps WHERE job_id=?").bind(&id).fetch_one(&self.store.pool).await?;
             let content = self.clean(&format!(
-                "Management job {id}: {}. {done}/{total} steps completed. {}",
+                "Management job {id} ({}): {}. {done}/{total} steps completed. {}",
+                row.get::<String, _>("name"),
                 row.get::<String, _>("status"),
                 row.get::<Option<String>, _>("detail").unwrap_or_default()
             ));

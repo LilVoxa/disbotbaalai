@@ -10,7 +10,7 @@ A Discord bot written in Rust ([Poise](https://github.com/serenity-rs/poise) + [
 - **Its own server profile** (owner only): attach an image and ask it to change its avatar or banner on the server, or give it a bio. The global profile stays in the Discord Developer Portal.
 - **Message cards and embeds**: modern Discord cards with buttons by default, classic embeds on request, and exact copies of an existing embed from a message link.
 - **Tickets**: panels with a menu or buttons, private ticket channels, assignment, priorities and text transcripts.
-- **Welcomes and automation**: join messages, reminders, daily digests, inactivity alerts and an automatic join role. These run without AI calls.
+- **Welcomes and automation**: join messages, reminders, daily digests, inactivity alerts, an automatic join role and scheduled moderation (kick, ban, unban, timeout or role change at a set time). These run without AI calls.
 - **Server review**: `/review` gives an honest read-only assessment of the server with suggested fixes.
 - **Jobs and templates**: multi-step management jobs that survive restarts, reusable templates with parameters, channel/role aliases and configuration snapshots.
 - **Memory**: lessons ("remember that…") and saved workflows.
