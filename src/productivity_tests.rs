@@ -1644,3 +1644,202 @@ async fn re_enabled_rules_skip_occurrences_missed_while_off() {
         .unwrap();
     assert!(!enabled);
 }
+fn in_one_hour() -> (i64, String) {
+    let at = poise::serenity_prelude::Timestamp::now().unix_timestamp() + 3600;
+    let text = poise::serenity_prelude::Timestamp::from_unix_timestamp(at)
+        .unwrap()
+        .to_string();
+    (at, text)
+}
+#[tokio::test]
+async fn a_scheduled_kick_waits_for_its_time_then_runs_once_and_reports() {
+    let (store, api, jobs) = fixture().await;
+    let rules = AutomationService::new(store.clone(), jobs.clone(), api.clone(), vec![]);
+    let (at, when) = in_one_hour();
+    let saved = rules
+        .command(
+            actor(),
+            args(json!({"operation":"save","name":"Kick later","kind":"moderation","action":"kick","member":"<@2>","reason":"inactive","start_at":when})),
+        )
+        .await
+        .unwrap();
+    assert_eq!(saved["member_id"], "2");
+    assert_eq!(saved["next_run_unix"], at);
+    let id = saved["id"].as_str().unwrap();
+    // Saving and waiting change nothing in the server.
+    rules.tick().await.unwrap();
+    jobs.tick().await.unwrap();
+    assert!(api.writes.lock().await.is_empty());
+    assert_eq!(
+        count(&store, "SELECT COUNT(*) FROM management_jobs").await,
+        0
+    );
+    rules.tick_at(at).await.unwrap();
+    rules.tick_at(at + 2).await.unwrap();
+    assert_eq!(
+        count(&store, "SELECT COUNT(*) FROM management_jobs").await,
+        1
+    );
+    jobs.tick().await.unwrap();
+    jobs.tick().await.unwrap();
+    {
+        let writes = api.writes.lock().await;
+        assert_eq!(writes.len(), 1);
+        assert_eq!(
+            (writes[0].0.as_str(), writes[0].1.as_str()),
+            ("DELETE", "/guilds/10/members/2")
+        );
+    }
+    assert_eq!(*api.reasons.lock().await, vec!["inactive"]);
+    let reports: Vec<String> = sqlx::query_scalar("SELECT content FROM notification_outbox")
+        .fetch_all(&store.pool)
+        .await
+        .unwrap();
+    assert_eq!(reports.len(), 1);
+    assert!(
+        reports[0].contains("Scheduled kick of <@2>") && reports[0].contains("succeeded"),
+        "{reports:?}"
+    );
+    let (next, enabled): (Option<i64>, bool) =
+        sqlx::query_as("SELECT next_run,enabled FROM automations WHERE id=?")
+            .bind(id)
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+    assert!(next.is_none() && !enabled);
+    // A rule that ran cannot be switched back on to run again.
+    assert!(
+        rules
+            .command(actor(), args(json!({"operation":"enable","id":id})))
+            .await
+            .is_err()
+    );
+}
+#[tokio::test]
+async fn a_deleted_or_disabled_scheduled_moderation_never_runs() {
+    let (store, api, jobs) = fixture().await;
+    let rules = AutomationService::new(store.clone(), jobs.clone(), api.clone(), vec![]);
+    let (at, when) = in_one_hour();
+    for cancel in ["delete", "disable"] {
+        let saved = rules
+            .command(
+                actor(),
+                args(json!({"operation":"save","name":"Ban later","kind":"moderation","action":"ban","member":"2","start_at":when})),
+            )
+            .await
+            .unwrap();
+        rules
+            .command(actor(), args(json!({"operation":cancel,"id":saved["id"]})))
+            .await
+            .unwrap();
+    }
+    rules.tick_at(at).await.unwrap();
+    jobs.tick().await.unwrap();
+    assert!(api.writes.lock().await.is_empty());
+    assert_eq!(
+        count(&store, "SELECT COUNT(*) FROM management_jobs").await,
+        0
+    );
+}
+#[tokio::test]
+async fn scheduled_moderation_is_checked_when_saved_and_again_when_it_runs() {
+    let (store, api, jobs) = fixture().await;
+    let rules = AutomationService::new(store.clone(), jobs.clone(), api.clone(), vec![]);
+    let (at, when) = in_one_hour();
+    let save = |extra: Value| {
+        let mut rule =
+            json!({"operation":"save","name":"Later","kind":"moderation","start_at":when});
+        for (key, value) in extra.as_object().unwrap() {
+            rule[key] = value.clone();
+        }
+        rules.command(actor(), args(rule))
+    };
+    for refused in [
+        // Above the bot's highest role.
+        json!({"action":"kick","member":"3"}),
+        json!({"member":"2"}),
+        json!({"action":"kick"}),
+        json!({"action":"kick","member":"2","interval_seconds":3600}),
+        json!({"action":"kick","member":"2","start_at":null}),
+        json!({"action":"timeout","member":"2"}),
+        json!({"action":"add_role","member":"2"}),
+        json!({"action":"unban","member":"someone"}),
+    ] {
+        assert!(save(refused.clone()).await.is_err(), "{refused}");
+    }
+    // A reminder is never a way to schedule a kick by mistake.
+    assert!(
+        rules
+            .command(
+                actor(),
+                args(json!({"operation":"save","name":"Mixed","kind":"reminder","content":"kick","action":"kick","member":"2","start_at":when})),
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(count(&store, "SELECT COUNT(*) FROM automations").await, 0);
+
+    // A name is resolved to an ID once, when the rule is saved.
+    api.get_values.lock().await.insert(
+        "/guilds/10/members/search?query=zig&limit=100".into(),
+        json!([{"user":{"id":"2","username":"el.zig","global_name":"zig"},"roles":["30"]}]),
+    );
+    let saved = save(json!({"action":"remove_role","member":"zig","role":"member"}))
+        .await
+        .unwrap();
+    assert_eq!(saved["member_id"], "2");
+    save(json!({"action":"timeout","member":"2","duration_seconds":600}))
+        .await
+        .unwrap();
+    // The bot loses its permissions before the rules come due.
+    api.permissions.store(0, Ordering::Relaxed);
+    rules.tick_at(at).await.unwrap();
+    for _ in 0..4 {
+        jobs.tick().await.unwrap();
+    }
+    assert!(api.writes.lock().await.is_empty());
+    let reports: Vec<String> = sqlx::query_scalar("SELECT content FROM notification_outbox")
+        .fetch_all(&store.pool)
+        .await
+        .unwrap();
+    assert_eq!(reports.len(), 2, "{reports:?}");
+    assert!(reports.iter().all(|r| r.contains("failed")), "{reports:?}");
+}
+#[tokio::test]
+async fn an_unresolved_member_name_lists_the_closest_members() {
+    let (_, api, _) = fixture().await;
+    let world = discord::World::fetch(api.as_ref(), 10).await.unwrap();
+    let el_zig = json!({"user":{"id":"2","username":"el.zig","global_name":"zig"},"roles":[]});
+    let ziggy = json!({"user":{"id":"3","username":"ziggy"},"nick":"Zig","roles":[]});
+    let search = |name: &str| format!("/guilds/10/members/search?query={name}&limit=100");
+    {
+        let mut values = api.get_values.lock().await;
+        values.insert(search("zig"), json!([el_zig, ziggy]));
+        values.insert(search("zi"), json!([ziggy]));
+        values.insert(search("el.zig"), json!([el_zig]));
+        values.insert(search("nobody"), json!([]));
+    }
+    // Two members are called "zig": neither is picked.
+    let error = world.member(api.as_ref(), "zig").await.unwrap_err();
+    let unresolved = error
+        .downcast_ref::<discord::UnresolvedMember>()
+        .expect("typed error");
+    assert_eq!(
+        unresolved.candidates,
+        ["el.zig (zig), ID 2", "ziggy (Zig), ID 3"]
+    );
+    assert!(
+        error
+            .to_string()
+            .starts_with("Member name is missing or ambiguous."),
+        "{error}"
+    );
+    // A near miss is offered, never chosen.
+    let error = world.member(api.as_ref(), "zi").await.unwrap_err();
+    assert!(error.to_string().contains("ziggy (Zig), ID 3"), "{error}");
+    let error = world.member(api.as_ref(), "nobody").await.unwrap_err();
+    assert!(!error.to_string().contains("Closest"), "{error}");
+    // The name as Discord displays it, with its "@".
+    let member = world.member(api.as_ref(), " @el.zig ").await.unwrap();
+    assert_eq!(member["user"]["id"], "2");
+}

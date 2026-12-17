@@ -580,6 +580,8 @@ impl World {
                 )
                 .await;
         }
+        // People write names the way Discord shows them: "@el.zig".
+        let target = target.trim().trim_start_matches('@');
         ensure!(
             target.len() <= 100 && !target.is_empty(),
             "Specify a member ID, mention, or exact name."
@@ -600,24 +602,27 @@ impl World {
             )
             .await?,
         )?;
-        let matches: Vec<_> = members
+        let exact = |m: &Value| {
+            [
+                m["nick"].as_str(),
+                m["user"]["username"].as_str(),
+                m["user"]["global_name"].as_str(),
+            ]
             .into_iter()
-            .filter(|m| {
-                [
-                    m["nick"].as_str(),
-                    m["user"]["username"].as_str(),
-                    m["user"]["global_name"].as_str(),
-                ]
-                .into_iter()
-                .flatten()
-                .any(|n| n.eq_ignore_ascii_case(target))
-            })
-            .collect();
-        ensure!(
-            matches.len() == 1,
-            "Member name is missing or ambiguous. Use a Discord user ID or mention."
-        );
-        Ok(matches.into_iter().next().expect("one match"))
+            .flatten()
+            .any(|n| n.eq_ignore_ascii_case(target))
+        };
+        let mut matches: Vec<_> = members.iter().filter(|m| exact(m)).cloned().collect();
+        if matches.len() == 1 {
+            return Ok(matches.remove(0));
+        }
+        // Several exact matches are the candidates; with none, whatever the
+        // search returned is the closest there is.
+        let candidates = if matches.is_empty() { members } else { matches };
+        Err(UnresolvedMember {
+            candidates: candidates.iter().take(5).map(describe_member).collect(),
+        }
+        .into())
     }
     pub async fn member_below(
         &self,
@@ -648,6 +653,35 @@ impl World {
             }
         }
         Ok(())
+    }
+}
+/// A member name that matched nobody, or several members. It is raised while
+/// resolving a target, so nothing has been written yet.
+#[derive(Debug)]
+pub struct UnresolvedMember {
+    /// The nearest members, as "username (display name), ID 123".
+    pub candidates: Vec<String>,
+}
+impl std::fmt::Display for UnresolvedMember {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Member name is missing or ambiguous. Use a Discord user ID or mention.")?;
+        if !self.candidates.is_empty() {
+            write!(f, " Closest members: {}.", self.candidates.join("; "))?;
+        }
+        Ok(())
+    }
+}
+impl std::error::Error for UnresolvedMember {}
+fn describe_member(member: &Value) -> String {
+    let short = |name: &str| name.chars().take(32).collect::<String>();
+    let username = short(member["user"]["username"].as_str().unwrap_or("unknown"));
+    let id = member["user"]["id"].as_str().unwrap_or("unknown");
+    match member["nick"]
+        .as_str()
+        .or(member["user"]["global_name"].as_str())
+    {
+        Some(display) => format!("{username} ({}), ID {id}", short(display)),
+        None => format!("{username}, ID {id}"),
     }
 }
 pub fn parse_id(value: &str) -> Result<u64> {
