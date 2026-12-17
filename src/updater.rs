@@ -10,9 +10,19 @@ use std::time::Duration;
 #[serde(deny_unknown_fields)]
 pub struct ReadCode {
     pub path: Option<String>,
+    /// First line to read, counted from 1. Defaults to 1.
     pub start_line: Option<usize>,
+    /// How many lines to read, 1–200. Defaults to 160.
     pub line_count: Option<usize>,
     pub search: Option<String>,
+}
+/// The line range the updater accepts: lines count from 1, at most 200 a read.
+/// A range just outside it is narrowed instead of failing the whole request.
+pub(crate) fn line_range(start_line: Option<usize>, line_count: Option<usize>) -> (usize, usize) {
+    (
+        start_line.unwrap_or(1).max(1),
+        line_count.unwrap_or(160).clamp(1, 200),
+    )
 }
 
 #[derive(Deserialize, Serialize, JsonSchema)]
@@ -128,9 +138,10 @@ impl UpdaterClient {
         if let Some(path) = args.path {
             url.query_pairs_mut().append_pair("path", &path);
         }
+        let (start_line, line_count) = line_range(args.start_line, args.line_count);
         url.query_pairs_mut()
-            .append_pair("start_line", &args.start_line.unwrap_or(1).to_string())
-            .append_pair("line_count", &args.line_count.unwrap_or(160).to_string());
+            .append_pair("start_line", &start_line.to_string())
+            .append_pair("line_count", &line_count.to_string());
         if let Some(search) = args.search {
             url.query_pairs_mut().append_pair("search", &search);
         }
@@ -176,6 +187,11 @@ impl UpdaterClient {
         candidate: Option<&str>,
     ) -> Result<Value> {
         actor.require_owner()?;
+        let args = ReadRustReference {
+            start_line: args.start_line.map(|line| line.max(1)),
+            line_count: args.line_count.map(|count| count.clamp(1, 200)),
+            ..args
+        };
         let mut url = reqwest::Url::parse("http://updater/reference")?;
         for (key, value) in serde_json::to_value(args)?
             .as_object()

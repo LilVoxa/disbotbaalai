@@ -205,6 +205,7 @@ impl CapabilityLearner {
         ];
         let mut inspected = HashMap::new();
         let mut refusal_recoveries = 0..2;
+        let mut failed_reads = 0;
         for _ in 0..24 {
             let message = self.model.complete(&messages, &definitions).await?;
             let calls = message["tool_calls"]
@@ -235,22 +236,39 @@ impl CapabilityLearner {
             );
             messages.push(message.clone());
             let output = match name {
-                "read_code" => {
-                    let request: ReadCode = serde_json::from_str(args)?;
-                    let path = request.path.clone();
-                    let data = self.code.read(actor, request).await?;
-                    if let (Some(path), Some(hash)) = (path, data["sha256"].as_str()) {
-                        inspected.insert(path, hash.to_owned());
+                "read_code" | "read_discord_docs" | "read_rust_reference" => {
+                    let read: Result<Value> = async {
+                        Ok(match name {
+                            "read_code" => {
+                                let request: ReadCode = serde_json::from_str(args)?;
+                                let path = request.path.clone();
+                                let data = self.code.read(actor, request).await?;
+                                if let (Some(path), Some(hash)) = (path, data["sha256"].as_str()) {
+                                    inspected.insert(path, hash.to_owned());
+                                }
+                                data
+                            }
+                            "read_discord_docs" => {
+                                documentation::read(actor, serde_json::from_str(args)?).await?
+                            }
+                            _ => {
+                                self.code
+                                    .rust_reference(actor, serde_json::from_str(args)?)
+                                    .await?
+                            }
+                        })
                     }
-                    data
-                }
-                "read_discord_docs" => {
-                    documentation::read(actor, serde_json::from_str(args)?).await?
-                }
-                "read_rust_reference" => {
-                    self.code
-                        .rust_reference(actor, serde_json::from_str(args)?)
-                        .await?
+                    .await;
+                    match read {
+                        Ok(data) => data,
+                        // A read changes nothing, so a rejected one is the
+                        // builder's to correct rather than the end of the job.
+                        Err(error) if failed_reads < 4 => {
+                            failed_reads += 1;
+                            json!({"ok":false,"error":format!("{error:#}"),"changed":false,"guidance":"This read failed and nothing was changed. Correct the arguments and continue: start_line counts from 1, line_count is 1–200, and path is an exact relative file from the listing (omit path to list files)."})
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
                 "already_available" => {
                     let existing: Existing = serde_json::from_str(args)?;
